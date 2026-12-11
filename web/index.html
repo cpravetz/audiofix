@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AudioFix — Bulk Audio Editor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#0f1115; --panel:#181b22; --border:#2a2f3a; --accent:#4f8cff; --ok:#3fb96f; --err:#e5534b; --text:#e6e9ef; --muted:#8a93a6; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+header { padding:14px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; }
+header h1 { font-size:18px; margin:0; }
+header .badge { font-size:11px; color:var(--muted); border:1px solid var(--border); padding:2px 8px; border-radius:10px; }
+main { max-width:1000px; margin:0 auto; padding:20px 24px 60px; }
+section { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:18px; }
+h2 { font-size:14px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+label { font-size:13px; color:var(--muted); display:block; margin:8px 0 4px; }
+input[type=text], input[type=number], select { width:100%; background:#0c0e12; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:13px; }
+button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:9px 16px; font-size:13px; cursor:pointer; }
+button.secondary { background:#2a2f3a; }
+button:disabled { opacity:.5; cursor:default; }
+.row { display:flex; gap:10px; align-items:end; flex-wrap:wrap; }
+.row > div { flex:1; min-width:150px; }
+table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
+th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+th { color:var(--muted); font-weight:500; }
+.op { display:flex; gap:8px; align-items:center; padding:8px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px; background:#0c0e12; }
+.op select, .op input { flex:1; }
+.op .num { flex:0 0 90px; }
+.addop { display:flex; gap:8px; margin-top:10px; }
+#fileTable { max-height:260px; overflow:auto; }
+.progress { height:8px; background:#0c0e12; border-radius:4px; overflow:hidden; margin-top:6px; }
+.progress > div { height:100%; background:var(--accent); width:0%; transition:width .2s; }
+#log { background:#0c0e12; border:1px solid var(--border); border-radius:6px; padding:10px; font-family:ui-monospace,Consolas,monospace; font-size:12px; max-height:220px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
+.ok { color:var(--ok); } .err { color:var(--err); }
+.checkline { display:flex; align-items:center; gap:8px; font-size:13px; margin-top:10px; color:var(--muted); }
+</style>
+</head>
+<body>
+<header><img src="/audiofix_logo.svg" alt="AudioFix" style="width:34px;height:34px;border-radius:8px;"><h1>AudioFix</h1><span class="badge" id="toolStatus">checking tools…</span></header>
+<main>
+
+<section>
+  <h2>1 · Input</h2>
+  <div class="row">
+    <div style="flex:3"><label>Files / folders (one per line)</label>
+      <textarea id="inputs" rows="3" style="width:100%;background:#0c0e12;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;font-size:13px" placeholder="C:\Music\album&#10;C:\clips\take01.wav"></textarea></div>
+  </div>
+  <div class="checkline"><input type="checkbox" id="recursive" checked> Include subfolders</div>
+  <div class="row" style="margin-top:10px">
+    <button onclick="doScan()">Rescan</button>
+    <button class="secondary" onclick="browseFolder()">Pick folder…</button>
+    <span id="scanHint" style="font-size:12px;color:var(--muted);align-self:center"></span>
+  </div>
+  <div id="fileTable"></div>
+</section>
+
+<section>
+  <h2>2 · Pipeline</h2>
+  <div id="ops"></div>
+  <div class="addop" style="border-top:1px dashed var(--border);padding-top:12px;margin-top:14px">
+    <span style="font-size:11px;color:var(--muted);align-self:center;white-space:nowrap">ADD STEP ↓</span>
+    <select id="opType">
+      <option value="trim_silence">Trim silence</option>
+      <option value="normalize">Normalize volume</option>
+      <option value="gain">Gain (dB)</option>
+      <option value="fade">Fade in/out</option>
+      <option value="resample">Resample</option>
+      <option value="channels">Channels</option>
+    </select>
+    <button onclick="addOp()">+ Add step</button>
+  </div>
+</section>
+
+<section>
+  <h2>3 · Output</h2>
+  <div class="row">
+    <div style="flex:2;display:flex;gap:6px;align-items:end">
+      <div style="flex:1"><label>Destination folder</label><input type="text" id="outputDir" placeholder="C:\Output"></div>
+      <button class="secondary" onclick="pickOutputDir()">Pick…</button>
+    </div>
+    <div><label>Layout</label>
+      <select id="destMode">
+        <option value="none">Flat (all in folder)</option>
+        <option value="mirror">Mirror source folders</option>
+        <option value="suffix">Next to source, _converted</option>
+        <option value="subfolder">Subfolder per source</option>
+      </select></div>
+    <div><label>Format</label>
+      <select id="fmt" onchange="fmtChanged()">
+        <option value="wav">WAV</option><option value="flac">FLAC</option>
+        <option value="mp3">MP3</option><option value="m4a">M4A/AAC</option>
+        <option value="ogg">OGG</option><option value="opus">Opus</option>
+      </select></div>
+    <div><label>Bitrate (lossy)</label>
+      <select id="bitrate"><option>320kbps</option><option>256kbps</option><option>192kbps</option><option>128kbps</option></select></div>
+    <div><label>Sample rate</label>
+      <select id="sr"><option value="">Keep</option><option>48000</option><option>44100</option><option>22050</option><option>16000</option></select></div>
+    <div><label>Bit depth (PCM/FLAC)</label>
+      <select id="bd"><option value="">Keep</option><option>16</option><option>24</option><option>32</option></select></div>
+  </div>
+  <div class="checkline"><input type="checkbox" id="dryRun" checked> Dry run (preview only)</div>
+</section>
+
+<section>
+  <h2>4 · Run</h2>
+  <div class="row">
+    <button id="runBtn" onclick="runJob()">▶ Start</button>
+    <button class="secondary" onclick="cancelJob()">Cancel</button>
+  </div>
+  <div class="progress"><div id="progBar"></div></div>
+  <div id="progLabel" style="font-size:12px;color:var(--muted);margin-top:6px">Idle</div>
+  <div id="fileProgress" style="margin-top:8px"></div>
+  <div id="log" hidden></div>
+</section>
+
+</main>
+<footer style="text-align:center;padding:16px;color:var(--muted);font-size:12px;border-top:1px solid var(--border)">Made by Seakaytee, Inc.</footer>
+
+<div id="browserDlg" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center">
+  <div style="background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:18px;width:440px;max-height:70vh;display:flex;flex-direction:column">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+      <img src="/audiofix_logo.svg" style="width:22px;height:22px;border-radius:5px">
+      <input type="text" id="brCurrent" style="flex:1" placeholder="Type a path and press Enter…" onkeydown="if(event.key==='Enter')brGo()">
+      <button class="secondary" onclick="brGo()">Go</button>
+      <button class="secondary" onclick="brUp()">↑</button>
+    </div>
+    <div id="brList" style="flex:1;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0c0e12"></div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="brPick()">Use this folder</button>
+      <button class="secondary" onclick="$('browserDlg').style.display='none'">Cancel</button>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let scannedFiles = [];
+
+function fmtChanged(){ /* could toggle bitrate visibility */ }
+
+// ---- folder browser ----
+let brPath = null;
+async function browseFolder(){
+  brMode = 'input';
+  $('browserDlg').style.display = 'flex';
+  brNav(null);
+}
+async function brNav(p){
+  const r = await (await fetch('/api/browse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p})})).json();
+  brPath = r.current;
+  $('brCurrent').value = r.current;
+  $('brList').innerHTML = (r.dirs||[]).map(d=>
+    `<div style="padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--border)" ondblclick="brNav('${d.path.replace(/\\/g,'\\\\').replace(/'/g,"\\'")}')">📁 ${d.name}</div>`).join('') || '<div style="padding:10px;color:var(--muted)">(no subfolders)</div>';
+}
+function brGo(){
+  const p = $('brCurrent').value.trim();
+  if(p) brNav(p);
+}
+async function brUp(){
+  const r = await (await fetch('/api/browse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:brPath})})).json();
+  if(r.parent) brNav(r.parent);
+}
+let brMode = 'input';
+function brPick(){
+  const chosen = $('brCurrent').value.trim() || brPath;
+  if(chosen){
+    if(brMode==='output'){ $('outputDir').value = chosen; }
+    else { $('inputs').value += ($('inputs').value? '\n':'') + chosen; scheduleScan(); }
+  }
+  $('browserDlg').style.display='none';
+}
+async function pickOutputDir(){
+  brMode = 'output';
+  $('browserDlg').style.display = 'flex';
+  brNav(null);
+}
+
+async function doScan(silent){
+  const inputs = $('inputs').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  if(!inputs.length){ scannedFiles=[]; renderFiles(); return; }
+  if(!silent) $('scanHint').textContent = 'scanning…';
+  const r = await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({inputs, recursive:$('recursive').checked})});
+  const d = await r.json();
+  scannedFiles = d.files||[];
+  renderFiles();
+  $('scanHint').textContent = scannedFiles.length ? `${scannedFiles.length} file(s) found` : '';
+}
+
+// auto-scan on any input change (debounced 400ms)
+let scanTimer = null;
+function scheduleScan(){
+  clearTimeout(scanTimer);
+  scanTimer = setTimeout(()=>doScan(true), 400);
+}
+
+function renderFiles(){
+  const t = $('fileTable');
+  if(!scannedFiles.length){ t.innerHTML='<div class="checkline">No files scanned yet.</div>'; return; }
+  t.innerHTML = '<table><tr><th>#</th><th>Name</th><th>Format</th><th>Duration</th><th>Channels</th><th>Rate</th><th>Size</th></tr>' +
+    scannedFiles.map((f,i)=>`<tr><td>${i+1}</td><td>${f.name}</td><td>${f.format}</td><td>${f.duration_secs.toFixed(1)}s</td><td>${f.channels}</td><td>${(f.sample_rate/1000).toFixed(1)}k</td><td>${(f.size_bytes/1048576).toFixed(1)}MB</td></tr>`).join('') +
+    '</table>';
+}
+
+const OP_DEFAULTS = {
+  trim_silence: ['threshold_db','min_start_sec','min_end_sec'],
+  normalize: ['mode','target_lufs'],
+  gain: ['db'],
+  fade: ['in_sec','out_sec'],
+  resample: ['sample_rate'],
+  channels: ['mode'],
+};
+
+function addOp(){
+  // If a run was requested but blocked because the pipeline was empty,
+  // do NOT auto-start after adding — let the user configure first.
+  pendingRun = false;
+  $('runBtn').textContent = '▶ Start';
+  const type = $('opType').value;
+  const div = document.createElement('div');
+  div.className = 'op';
+  div.dataset.type = type;
+  let fields = '';
+  const L = (t,html)=>`<label style="margin:0 2px 0 0;color:var(--muted);font-size:11px;align-self:center;white-space:nowrap">${t}</label>`;
+  if(type==='trim_silence') fields = `<span class="lbl">Trim silence</span>`
+    + L('Threshold (dB)') + `<input class="num" value="-50">`
+    + L('Min silence to keep (s)') + `<input class="num" value="0.1">`
+    + L('Min tail (s)') + `<input class="num" value="0.5">`;
+  else if(type==='normalize') fields = `<span class="lbl">Normalize</span>`
+    + L('Mode') + `<select style="flex:0 0 110px"><option>loudnorm</option><option>peak</option></select>`
+    + L('Target LUFS') + `<input class="num" value="-16">`;
+  else if(type==='gain') fields = `<span class="lbl">Gain</span>`
+    + L('Amount (dB)') + `<input class="num" value="0">`;
+  else if(type==='fade') fields = `<span class="lbl">Fade</span>`
+    + L('Fade in (s)') + `<input class="num" value="0">`
+    + L('Fade out (s)') + `<input class="num" value="0">`;
+  else if(type==='resample') fields = `<span class="lbl">Resample</span>`
+    + L('Sample rate (Hz)') + `<input class="num" value="48000">`;
+  else if(type==='channels') fields = `<span class="lbl">Channels</span>`
+    + L('Convert to') + `<select style="flex:0 0 110px"><option value="keep">keep</option><option value="mono">mono</option><option value="stereo">stereo</option></select>`;
+  div.innerHTML = fields + ' <button class="secondary" onclick="this.parentNode.remove()">✕</button>';
+  $('ops').appendChild(div);
+}
+
+function collectOps(){
+  return [...document.querySelectorAll('#ops .op')].map(div=>{
+    const t = div.dataset.type;
+    const vals = [...div.querySelectorAll('input,select')].map(e=>e.value);
+    const p = {};
+    if(t==='trim_silence'){ p.threshold_db=+vals[0]; p.min_start_sec=+vals[1]; p.min_end_sec=+vals[2]; }
+    if(t==='normalize'){ p.mode=vals[0]; p.target_lufs=+vals[1]; }
+    if(t==='gain') p.db=+vals[0];
+    if(t==='fade'){ p.in_sec=+vals[0]; p.out_sec=+vals[1]; }
+    if(t==='resample') p.sample_rate=+vals[0];
+    if(t==='channels') p.mode=vals[0];
+    return {type:t, params:p};
+  });
+}
+
+let es = null;
+let pendingRun = false;
+let fileStates = {};   // index -> {name, state, pct}
+let totalFiles = 0;
+async function runJob(){
+  // Gate: must have at least one configured pipeline step (or an explicit format change)
+  const ops = collectOps();
+  if(ops.length === 0){
+    pendingRun = true;
+    $('runBtn').textContent = '… add a pipeline step first';
+    alert('Add at least one pipeline step (and configure its parameters) before starting.\n\nTip: pick a step from the dropdown above and press “+ Add step”. The run will only begin after you press Start again.');
+    return;
+  }
+  const cfg = {
+    inputs: $('inputs').value.split('\n').map(s=>s.trim()).filter(Boolean),
+    recursive: $('recursive').checked,
+    operations: ops,
+    output_dir: $('outputDir').value,
+    destination_mode: $('destMode').value,
+    output_format: $('fmt').value,
+    bitrate: $('bitrate').value,
+    sample_rate: $('sr').value ? +$('sr').value : null,
+    bit_depth: $('bd').value ? +$('bd').value : null,
+    overwrite: false,
+    dry_run: $('dryRun').checked,
+  };
+  if(!cfg.inputs.length){ alert('No inputs'); return; }
+  if(!cfg.output_dir && (cfg.destination_mode==='none'||cfg.destination_mode==='mirror')){ alert('Choose a destination folder (or switch layout to “Next to source”)'); return; }
+  $('log').hidden = false;
+  $('log').textContent = '';
+  $('progLabel').textContent = 'Starting…';
+  $('runBtn').disabled = true;
+  $('runBtn').textContent = '⏳ Working…';
+  // subscribe FIRST so no progress events are missed, then fire the job
+  listen();
+  const r = await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+  const d = await r.json();
+  if(!d.started){ alert('Failed: '+d.error); $('runBtn').disabled=false; $('runBtn').textContent='▶ Start'; return; }
+}
+
+function listen(){
+  if(es) es.close();
+  es = new EventSource('/api/events');
+  es.onmessage = (e)=>{
+    const ev = JSON.parse(e.data);
+    if(ev.Started){
+      totalFiles = ev.Started.total;
+      fileStates = {};
+      $('fileProgress').innerHTML = '';
+      $('progLabel').textContent = `Processing 0/${totalFiles} files…`;
+      $('progBar').style.width = '2%';
+    }
+    else if(ev.FileStart){
+      fileStates[ev.FileStart.index] = {name: ev.FileStart.name, state:'run', pct:0};
+      renderFileProgress();
+    }
+    else if(ev.FileProgress){
+      const st = fileStates[ev.FileProgress.index];
+      if(st){ st.pct = ev.FileProgress.percent; renderFileProgress(); }
+      const done = Object.values(fileStates).filter(s=>s.state==='done').length;
+      const runningPct = Object.values(fileStates).filter(s=>s.state==='run').reduce((a,s)=>a+s.pct,0)/Math.max(totalFiles,1);
+      $('progBar').style.width = (2 + (done/totalFiles)*98 + runningPct) + '%';
+    }
+    else if(ev.FileDone){
+      const st = fileStates[ev.FileDone.index];
+      if(st){ st.state='done'; st.ok=ev.FileDone.ok; st.msg=ev.FileDone.message; st.pct=100; renderFileProgress(); }
+      const done = Object.values(fileStates).filter(s=>s.state==='done').length;
+      $('progBar').style.width = (2 + (done/Math.max(totalFiles,1))*98) + '%';
+      $('progLabel').textContent = `Processed ${done}/${totalFiles} files`;
+      log((ev.FileDone.ok?'✓ ':'✗ ')+ev.FileDone.name+(ev.FileDone.message!=='ok'?' — '+ev.FileDone.message:''), ev.FileDone.ok);
+    }
+    else if(ev.Finished){
+      const skip = ev.Finished.skipped ? `, ${ev.Finished.skipped} skipped` : '';
+      $('progLabel').textContent = `Done: ${ev.Finished.ok} ok, ${ev.Finished.failed} failed${skip}`;
+      $('progBar').style.width = '100%';
+      log(`All done: ${ev.Finished.ok} ok, ${ev.Finished.failed} failed${skip}`, ev.Finished.failed===0);
+      es.close(); es=null;
+      $('runBtn').disabled = false;
+      $('runBtn').textContent = '▶ Start';
+    }
+  };
+}
+
+function renderFileProgress(){
+  const el = $('fileProgress');
+  el.innerHTML = Object.entries(fileStates)
+    .sort((a,b)=>a[0]-b[0])
+    .slice(-8)  // show last 8 for long batches
+    .map(([i,s])=>{
+      const color = s.state==='run' ? 'var(--accent)' : (s.ok ? 'var(--ok)' : 'var(--err)');
+      const icon = s.state==='run' ? '▶' : (s.ok ? '✓' : '✗');
+      return `<div style="margin-bottom:6px">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted)">
+          <span>${icon} ${s.name}</span><span>${Math.round(s.pct)}%</span>
+        </div>
+        <div class="progress" style="height:5px"><div style="background:${color};width:${s.pct}%"></div></div>
+      </div>`;
+    }).join('');
+}
+async function cancelJob(){ await fetch('/api/cancel',{method:'POST'}); log('cancel requested…'); }
+function log(msg, isOk){
+  const el = $('log');
+  const span = document.createElement('div');
+  span.textContent = msg;
+  if(isOk===true) span.className='ok'; else if(isOk===false) span.className='err';
+  el.appendChild(span);
+  el.scrollTop = el.scrollHeight;
+}
+
+(async ()=>{
+  const toolsReady = async()=>{
+    try { const r = await (await fetch('/api/tools')).json(); return !!(r.ffmpeg && r.ffprobe); }
+    catch(e){ return false; }
+  };
+  if(await toolsReady()){
+    $('toolStatus').textContent = 'ffmpeg ready';
+  } else {
+    // Startup auto-install is running in the background; poll until ready.
+    $('toolStatus').innerHTML = 'installing ffmpeg… (one-time download) — <a href="#" style="color:var(--accent)" onclick="installFfmpeg();return false">retry now</a>';
+    const timer = setInterval(async()=>{
+      if(await toolsReady()){ clearInterval(timer); $('toolStatus').textContent = 'ffmpeg ready'; }
+    }, 3000);
+  }
+  renderFiles();
+})();
+
+async function installFfmpeg(){
+  $('toolStatus').textContent = 'installing ffmpeg… (one-time download)';
+  const r = await (await fetch('/api/install-ffmpeg',{method:'POST'})).json();
+  if(r.ok){ $('toolStatus').textContent = 'ffmpeg installed ✓'; }
+  else { $('toolStatus').textContent = '⚠ install failed: ' + r.error; }
+}
+
+// wire auto-scan listeners
+$('inputs').addEventListener('input', scheduleScan);
+$('recursive').addEventListener('change', scheduleScan);
+</script>
+</body>
+</html>
