@@ -31,6 +31,14 @@ th { color:var(--muted); font-weight:500; }
 #fileTable { max-height:260px; overflow:auto; }
 .progress { height:8px; background:#0c0e12; border-radius:4px; overflow:hidden; margin-top:6px; }
 .progress > div { height:100%; background:var(--accent); width:0%; transition:width .2s; }
+/* While a run is still starting up there is no percentage yet, so the
+   bar slides back and forth instead of sitting at 0%. */
+.progress.indeterminate > div { width:35% !important; transition:none; animation:indet 1.2s ease-in-out infinite; }
+@keyframes indet { 0%{margin-left:0} 50%{margin-left:65%} 100%{margin-left:0} }
+#stageStatus { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--accent); margin-top:6px; }
+#stageStatus[hidden] { display:none; }
+.spinner { display:inline-block; width:12px; height:12px; flex:0 0 auto; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
+@keyframes spin { to { transform:rotate(360deg); } }
 #log { background:#0c0e12; border:1px solid var(--border); border-radius:6px; padding:10px; font-family:ui-monospace,Consolas,monospace; font-size:12px; max-height:220px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
 .ok { color:var(--ok); } .err { color:var(--err); }
 .checkline { display:flex; align-items:center; gap:8px; font-size:13px; margin-top:10px; color:var(--muted); }
@@ -107,9 +115,11 @@ th { color:var(--muted); font-weight:500; }
   <div class="row">
     <button id="runBtn" onclick="runJob()">▶ Start</button>
     <button class="secondary" onclick="cancelJob()">Cancel</button>
+    <button class="secondary" id="resetBtn" onclick="resetAll()" title="Clear output panels and restore initial settings (keeps the input folder list)">↺ Reset</button>
   </div>
-  <div class="progress"><div id="progBar"></div></div>
+  <div class="progress" id="progWrap"><div id="progBar"></div></div>
   <div id="progLabel" style="font-size:12px;color:var(--muted);margin-top:6px">Idle</div>
+  <div id="stageStatus" hidden><span class="spinner" aria-hidden="true"></span><span id="stageText"></span></div>
   <div id="fileProgress" style="margin-top:8px"></div>
   <div id="log" hidden></div>
 </section>
@@ -260,6 +270,43 @@ let es = null;
 let pendingRun = false;
 let fileStates = {};   // index -> {name, state, pct}
 let totalFiles = 0;
+let running = false;
+let runGeneration = 0; // bumped on Reset so late events from a cancelled run are ignored
+let runStartedAt = null;
+let stageTimer = null;
+let stageBase = '';
+
+function renderStageText(){
+  if(runStartedAt === null) return;
+  const secs = Math.floor((Date.now() - runStartedAt) / 1000);
+  $('stageText').textContent = secs >= 2 ? `${stageBase} (${secs}s)` : stageBase;
+}
+
+// Show what the run is currently doing while it starts up (before the
+// first per-file progress). Major stages are also kept in the log.
+function setStage(message, major){
+  stageBase = message;
+  $('progLabel').textContent = message;
+  $('stageStatus').hidden = false;
+  $('progWrap').classList.add('indeterminate');
+  renderStageText();
+  if(major) log(message);
+}
+
+function clearStage(){
+  $('stageStatus').hidden = true;
+  $('progWrap').classList.remove('indeterminate');
+  if(stageTimer){ clearInterval(stageTimer); stageTimer = null; }
+  runStartedAt = null;
+  stageBase = '';
+}
+
+function endRunUI(){
+  running = false;
+  clearStage();
+  $('runBtn').disabled = false;
+  $('runBtn').textContent = '▶ Start';
+}
 async function runJob(){
   // Gate: must have at least one configured pipeline step (or an explicit format change)
   const ops = collectOps();
@@ -286,22 +333,54 @@ async function runJob(){
   if(!cfg.output_dir && (cfg.destination_mode==='none'||cfg.destination_mode==='mirror')){ alert('Choose a destination folder (or switch layout to “Next to source”)'); return; }
   $('log').hidden = false;
   $('log').textContent = '';
-  $('progLabel').textContent = 'Starting…';
+  fileStates = {};
+  totalFiles = 0;
+  $('fileProgress').innerHTML = '';
+  $('progBar').style.width = '0%';
+  running = true;
+  const gen = ++runGeneration;
+  runStartedAt = Date.now();
+  stageTimer = setInterval(renderStageText, 500);
   $('runBtn').disabled = true;
   $('runBtn').textContent = '⏳ Working…';
+  setStage(`Preparing run — collecting settings (${ops.length} pipeline step(s), ${cfg.output_format.toUpperCase()} output${cfg.dry_run?', dry run':''}, ${cfg.inputs.length} input(s))…`, true);
   // subscribe FIRST so no progress events are missed, then fire the job
-  listen();
-  const r = await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
-  const d = await r.json();
-  if(!d.started){ alert('Failed: '+d.error); $('runBtn').disabled=false; $('runBtn').textContent='▶ Start'; return; }
+  listen(gen);
+  setStage('Opening live progress stream and sending the job to the server…', false);
+  try {
+    const r = await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+    const d = await r.json();
+    if(gen !== runGeneration) return; // Reset happened while the job ran; leave the cleared UI alone
+    if(!d.started){
+      log('Failed: '+d.error, false);
+      endRunUI();
+      $('progLabel').textContent = 'Idle — the job did not start';
+      alert('Failed: '+d.error);
+      return;
+    }
+    // Note: /api/run replies only once the job is over, so by the time we
+    // get here the Finished event may already have restored the button.
+    // If it hasn't, preparation is still under way on the server.
+    if(running) setStage('Job accepted by the server — waiting for it to finish preparing…', false);
+  } catch(e){
+    if(gen !== runGeneration) return;
+    log('Failed to reach the server: '+e, false);
+    endRunUI();
+    $('progLabel').textContent = 'Idle — could not reach the server';
+  }
 }
 
-function listen(){
+function listen(gen){
   if(es) es.close();
   es = new EventSource('/api/events');
   es.onmessage = (e)=>{
+    if(gen !== undefined && gen !== runGeneration) return; // stale stream from before a Reset
     const ev = JSON.parse(e.data);
-    if(ev.Started){
+    if(ev.Stage){
+      setStage(ev.Stage.message, ev.Stage.major);
+    }
+    else if(ev.Started){
+      clearStage(); // preparation is over; per-file progress takes over
       totalFiles = ev.Started.total;
       fileStates = {};
       $('fileProgress').innerHTML = '';
@@ -329,13 +408,16 @@ function listen(){
     }
     else if(ev.Finished){
       const skip = ev.Finished.skipped ? `, ${ev.Finished.skipped} skipped` : '';
-      $('progLabel').textContent = `Done: ${ev.Finished.ok} ok, ${ev.Finished.failed} failed${skip}`;
-      $('progBar').style.width = '100%';
+      const summary = `Done: ${ev.Finished.ok} ok, ${ev.Finished.failed} failed${skip}`;
       log(`All done: ${ev.Finished.ok} ok, ${ev.Finished.failed} failed${skip}`, ev.Finished.failed===0);
-      es.close(); es=null;
-      $('runBtn').disabled = false;
-      $('runBtn').textContent = '▶ Start';
+      if(es){ es.close(); es=null; }
+      endRunUI();
+      $('progLabel').textContent = summary;
+      $('progBar').style.width = '100%';
     }
+  };
+  es.onerror = ()=>{
+    if(gen === runGeneration && running) setStage('Live progress connection interrupted — the browser will retry automatically…', false);
   };
 }
 
@@ -356,6 +438,50 @@ function renderFileProgress(){
     }).join('');
 }
 async function cancelJob(){ await fetch('/api/cancel',{method:'POST'}); log('cancel requested…'); }
+
+// Clear the output/run panels and restore every setting to its initial
+// value. The input folder list (and its scanned file table) is kept.
+// Safe to press mid-run: the job is cancelled and late events from it
+// are ignored, so they cannot repopulate the cleared panels.
+async function resetAll(){
+  runGeneration++; // invalidate events/fetch replies from any run in flight
+  const wasRunning = running;
+  running = false;
+  if(es){ es.close(); es = null; }
+  if(wasRunning){
+    try { await fetch('/api/cancel',{method:'POST'}); } catch(e) { /* server may be gone; UI still resets */ }
+  }
+  clearStage();
+  pendingRun = false;
+
+  // Pipeline back to empty, step picker back to its first entry.
+  $('ops').innerHTML = '';
+  $('opType').selectedIndex = 0;
+
+  // Output back to the initial defaults.
+  $('outputDir').value = '';
+  $('destMode').selectedIndex = 0;
+  $('fmt').selectedIndex = 0;
+  $('bitrate').selectedIndex = 0;
+  $('sr').selectedIndex = 0;
+  $('bd').selectedIndex = 0;
+  $('dryRun').checked = true;
+
+  // Run/output panels back to their initial, empty state.
+  fileStates = {};
+  totalFiles = 0;
+  $('fileProgress').innerHTML = '';
+  $('log').innerHTML = '';
+  $('log').hidden = true;
+  $('progBar').style.width = '0%';
+  $('progLabel').textContent = 'Idle';
+  $('runBtn').disabled = false;
+  $('runBtn').textContent = '▶ Start';
+  $('browserDlg').style.display = 'none';
+  // Deliberately kept: #inputs (the folder list) and the "Include
+  // subfolders" choice, along with their scanned file table, plus the
+  // ffmpeg-ready banner — none of those are output state.
+}
 function log(msg, isOk){
   const el = $('log');
   const span = document.createElement('div');

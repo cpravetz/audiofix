@@ -28,6 +28,11 @@ pub struct JobConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub enum JobEvent {
+    /// Human-readable startup/preparation status, sent while a run is
+    /// being set up (before `Started`). `major` stages are also kept in
+    /// the UI log; minor ones (e.g. per-file scan progress) only update
+    /// the transient status line.
+    Stage { message: String, major: bool },
     Started { total: usize },
     FileStart { index: usize, name: String },
     FileDone { index: usize, name: String, ok: bool, message: String },

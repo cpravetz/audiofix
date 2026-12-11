@@ -125,7 +125,12 @@ Linux: johnvansickle static build). Or install FFmpeg yourself (e.g.
    sample rate, and bit depth. *Dry run* is checked by default and only
    previews what would be written; uncheck it to actually convert.
 4. **Run** — press *Start* to process the batch with per-file progress, or
-   *Cancel* to stop it.
+   *Cancel* to stop it. While a run is starting, the status line and log
+   narrate each preparation stage (validating settings, loading/scanning
+   the file list, inspecting files, locating ffmpeg, preparing the output
+   folder, configuring the pipeline). *Reset* clears the output panels
+   and restores all settings to their initial values (keeping the input
+   folder list); pressing it mid-run also cancels the run.
 
 Sample files for trying things out are in `testdata/`
 (`song.mp3`, `song.flac`, `trimmed_test.wav`).

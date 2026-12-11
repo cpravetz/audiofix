@@ -199,6 +199,7 @@ async fn api_tools() -> Json<serde_json::Value> {
 
 static EVENT_TX: Mutex<Option<mpsc::UnboundedSender<String>>> = Mutex::const_new(None);
 static CANCEL: Mutex<bool> = Mutex::const_new(false);
+static RUNNING: Mutex<bool> = Mutex::const_new(false);
 
 async fn api_events() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut guard = EVENT_TX.lock().await;
@@ -221,9 +222,23 @@ struct RunRequest {
 }
 
 async fn api_run(Json(req): Json<RunRequest>) -> Json<serde_json::Value> {
+    // One job at a time: Reset/Cancel lets the user start again right
+    // away, but a cancelled job may still be finishing its current file.
+    // Refuse a concurrent run rather than interleaving two jobs' events.
+    {
+        let mut running = RUNNING.lock().await;
+        if *running {
+            return Json(serde_json::json!({
+                "started": false,
+                "error": "A run is already in progress — wait for it to finish (or press Cancel, then wait a moment) before starting another.",
+            }));
+        }
+        *running = true;
+    }
     *CANCEL.lock().await = false;
     let cfg = req.config;
     let result = tokio::task::spawn_blocking(move || run_job(cfg)).await;
+    *RUNNING.lock().await = false;
     match result {
         Ok(_) => Json(serde_json::json!({"started": true})),
         Err(e) => Json(serde_json::json!({"started": false, "error": e.to_string()})),
@@ -260,7 +275,14 @@ fn send_event(ev: &JobEvent) {
     }
 }
 
+/// Report a startup/preparation stage so the UI can show what the run is
+/// doing instead of sitting on "Starting…".
+fn send_stage(message: String, major: bool) {
+    send_event(&JobEvent::Stage { message, major });
+}
+
 fn run_job(cfg: JobConfig) {
+    send_stage("Validating pipeline configuration…".into(), true);
     // Guard: refuse a no-op job (no operations AND no format/parameter change).
     let has_filter_ops = !job::build_filter_args(&cfg.operations).0.is_empty();
     let is_format_change = cfg.output_format != "wav";
@@ -275,7 +297,32 @@ fn run_job(cfg: JobConfig) {
         return;
     }
 
-    let scan = scan::scan_inputs(&cfg.inputs, cfg.recursive);
+    send_stage(
+        format!(
+            "Loading file list — scanning {} input(s) for audio files{}…",
+            cfg.inputs.len(),
+            if cfg.recursive { " (including subfolders)" } else { "" }
+        ),
+        true,
+    );
+    // Scanning/probing is usually the long silent stretch before the
+    // first `Started` event, so report per-file progress (throttled to
+    // roughly 100 updates) while it runs.
+    let mut last_scan_report = 0usize;
+    let scan = scan::scan_inputs_with_progress(&cfg.inputs, cfg.recursive, |done, total, path| {
+        let step = (total / 100).max(1);
+        if done == 1 || done == total || done.saturating_sub(last_scan_report) >= step {
+            last_scan_report = done;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            send_stage(
+                format!("Inspecting audio file {done} of {total}: {name}…"),
+                false,
+            );
+        }
+    });
     let files: Vec<scan::MediaInfo> = scan.files;
     if files.is_empty() {
         send_event(&JobEvent::FileDone {
@@ -295,7 +342,13 @@ fn run_job(cfg: JobConfig) {
         });
         return;
     }
-    send_event(&JobEvent::Started { total: files.len() });
+    send_stage(
+        format!(
+            "File list loaded — found {} audio file(s). Checking for ffmpeg…",
+            files.len()
+        ),
+        true,
+    );
 
     *FILE_DURS.blocking_lock() = files.iter().map(|f| f.duration_secs).collect();
 
@@ -318,10 +371,38 @@ fn run_job(cfg: JobConfig) {
     };
 
     let out_root = std::path::PathBuf::from(&cfg.output_dir);
-    if !cfg.dry_run {
+    if cfg.dry_run {
+        send_stage(
+            format!(
+                "ffmpeg ready — dry run, so no output folder will be created or written ({} file(s) will be previewed)…",
+                files.len()
+            ),
+            true,
+        );
+    } else {
+        send_stage(
+            format!(
+                "ffmpeg ready — preparing output folder {}…",
+                out_root.display()
+            ),
+            true,
+        );
         let _ = std::fs::create_dir_all(&out_root);
     }
 
+    send_stage(
+        format!(
+            "Configuring pipeline — {} step(s) for {} output{}…",
+            cfg.operations.len(),
+            cfg.output_format.to_uppercase(),
+            if has_filter_ops {
+                ""
+            } else {
+                " (format change only)"
+            }
+        ),
+        true,
+    );
     let (filters, _globals) = job::build_filter_args(&cfg.operations);
     let codec = job::codec_args(&cfg);
 
@@ -330,6 +411,18 @@ fn run_job(cfg: JobConfig) {
         .map(|n| n.get())
         .unwrap_or(4)
         .min(8);
+    send_stage(
+        format!(
+            "Starting {} worker(s) to process {} file(s){}…",
+            workers,
+            files.len(),
+            if cfg.dry_run { " (dry run)" } else { "" }
+        ),
+        true,
+    );
+    // Only now is preparation over: `Started` switches the UI from the
+    // indeterminate startup stages to determinate per-file progress.
+    send_event(&JobEvent::Started { total: files.len() });
     let work: std::sync::Mutex<std::collections::VecDeque<usize>> =
         std::sync::Mutex::new((0..files.len()).collect());
     let ok_count = std::sync::atomic::AtomicUsize::new(0);

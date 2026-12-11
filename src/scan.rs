@@ -210,6 +210,17 @@ pub struct ScanResult {
 
 /// Scan a list of files and/or folders (recursive) for supported audio files.
 pub fn scan_inputs(inputs: &[String], recursive: bool) -> ScanResult {
+    scan_inputs_with_progress(inputs, recursive, |_, _, _| {})
+}
+
+/// Like [`scan_inputs`], but invokes `on_file(done, total, path)` before
+/// inspecting each audio file (1-based `done`), so callers can report
+/// progress during what is usually the slowest part of a scan.
+pub fn scan_inputs_with_progress<F: FnMut(usize, usize, &Path)>(
+    inputs: &[String],
+    recursive: bool,
+    mut on_file: F,
+) -> ScanResult {
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     let mut skipped_dirs = Vec::new();
 
@@ -234,18 +245,21 @@ pub fn scan_inputs(inputs: &[String], recursive: bool) -> ScanResult {
     }
 
     let ffmpeg_ok = ffprobe_path().is_some();
+    let audio_paths: Vec<std::path::PathBuf> = paths
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| AUDIO_EXTS.contains(&e.to_lowercase().as_str()))
+                .unwrap_or(false)
+        })
+        .collect();
+    let total = audio_paths.len();
     let mut files = Vec::new();
-    for p in paths {
-        let ext_ok = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| AUDIO_EXTS.contains(&e.to_lowercase().as_str()))
-            .unwrap_or(false);
-        if !ext_ok {
-            continue;
-        }
+    for (i, p) in audio_paths.iter().enumerate() {
+        on_file(i + 1, total, p);
         files.push(if ffmpeg_ok {
-            probe_file(&p)
+            probe_file(p)
         } else {
             MediaInfo {
                 path: p.to_string_lossy().into_owned(),
@@ -356,6 +370,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(flat.files.len(), 1, "non-recursive scan should see top-level only");
         assert_eq!(deep.files.len(), 2, "recursive scan should see subfolder files");
+    }
+
+    #[test]
+    fn scan_progress_reports_each_audio_file() {
+        let root = std::env::temp_dir().join(format!("audiofix-scan-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.wav"), b"").unwrap();
+        std::fs::write(root.join("b.wav"), b"").unwrap();
+        std::fs::write(root.join("notes.txt"), b"").unwrap();
+
+        let inputs = vec![root.to_string_lossy().into_owned()];
+        let mut seen: Vec<(usize, usize, String)> = Vec::new();
+        let res = scan_inputs_with_progress(&inputs, true, |done, total, path| {
+            seen.push((done, total, path.file_name().unwrap().to_string_lossy().into_owned()));
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(res.files.len(), 2);
+        assert_eq!(seen.len(), 2, "progress should fire once per audio file, not per file on disk");
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[0].1, 2);
+        assert_eq!(seen[1].0, 2);
+        assert_eq!(seen[1].1, 2);
     }
 
     #[test]
